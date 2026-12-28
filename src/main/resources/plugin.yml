@@ -584,7 +584,7 @@ permissions:
     default: op
 
   griefprevention.restoresnapshot:
-    description: Allows creating snapshots for rent claims; claims are restored from the latest snapshot on eviction
+    description: Manage rental snapshots for owned claims and subdivisions. Add griefprevention.admin for global access.
     default: op
 
   # === GLOBAL CLAIM LIMIT PERMISSIONS ===

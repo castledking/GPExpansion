@@ -27,6 +27,7 @@ import codes.castled.gpexpansion.gp.GPBridge;
 import codes.castled.gpexpansion.scheduler.TaskHandle;
 import codes.castled.gpexpansion.scheduler.SchedulerAdapter;
 import codes.castled.gpexpansion.storage.ClaimDataStore;
+import codes.castled.gpexpansion.storage.ClaimSnapshotStore;
 import codes.castled.gpexpansion.util.ClaimCustomizationUtil;
 import codes.castled.gpexpansion.util.SafeTeleportUtil;
 import codes.castled.gpexpansion.waypoint.WaypointBarMode;
@@ -3028,10 +3029,29 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
         return true;
     }
 
+    public List<String> snapshotRemovalCompletions(CommandSender sender, String prefix) {
+        if (!(sender instanceof Player player)) return List.of();
+        List<String> ids = new SnapshotAccess(gp, plugin.getSnapshotStore(), player).completions(prefix);
+        return ids.isEmpty() ? List.of("<snapshotId>") : ids;
+    }
+
+    private void sendSnapshots(CommandSender sender, List<ClaimSnapshotStore.SnapshotEntry> entries) {
+        if (entries.isEmpty()) {
+            Mini.send(sender, plugin.getMessages().get("snapshot.list-empty"));
+            return;
+        }
+        Mini.send(sender, plugin.getMessages().get("snapshot.list-header", "{count}", String.valueOf(entries.size())));
+        java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm");
+        for (ClaimSnapshotStore.SnapshotEntry entry : entries) {
+            Mini.send(sender, plugin.getMessages().get("snapshot.list-entry",
+                    "{id}", entry.id, "{date}", sdf.format(new java.util.Date(entry.created))));
+        }
+    }
+
     private boolean handleSnapshot(CommandSender sender, String[] args) {
         if (!requirePlayer(sender)) return true;
         Player player = (Player) sender;
-        if (!player.hasPermission(codes.castled.gpexpansion.storage.ClaimSnapshotStore.getPermission())) {
+        if (!player.hasPermission(ClaimSnapshotStore.getPermission())) {
             Mini.send(sender, plugin.getMessages().get("general.no-permission"));
             return true;
         }
@@ -3039,14 +3059,14 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
         String action = args.length > 0 ? args[0].toLowerCase(Locale.ROOT) : "create";
         String[] rest = args.length > 1 ? Arrays.copyOfRange(args, 1, args.length) : new String[0];
 
-        // Handle "snapshot remove" before requiring claim context - only needs snapshotId, searches all claims
+        SnapshotAccess access = new SnapshotAccess(gp, plugin.getSnapshotStore(), player);
         if ("remove".equals(action)) {
             if (rest.length < 1 || rest[0] == null || rest[0].trim().isEmpty()) {
                 Mini.send(sender, plugin.getMessages().get("snapshot.remove-usage"));
                 return true;
             }
             String removeSnapshotId = rest[0].trim();
-            boolean ok = plugin.getSnapshotStore().removeSnapshotById(removeSnapshotId);
+            boolean ok = access.remove(removeSnapshotId);
             if (ok) {
                 Mini.send(sender, plugin.getMessages().get("snapshot.removed", "{id}", removeSnapshotId));
             } else {
@@ -3055,80 +3075,44 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
             return true;
         }
 
-        // Handle "snapshot list all" before requiring claim context
-        if ("list".equals(action) && rest.length >= 1 && "all".equalsIgnoreCase(rest[0])) {
-            java.util.List<String> claimIds = plugin.getSnapshotStore().listClaimIdsWithSnapshots();
-            if (claimIds.isEmpty()) {
-                Mini.send(sender, plugin.getMessages().get("snapshot.list-empty"));
-                return true;
+        // In wilderness, a bare list has the same scope as list all.
+        if ("list".equals(action) && (rest.length > 0 ? "all".equalsIgnoreCase(rest[0])
+                : gp.getClaimAt(player.getLocation(), player).isEmpty())) {
+            boolean found = false;
+            for (String cid : access.visibleClaimIds()) {
+                List<ClaimSnapshotStore.SnapshotEntry> entries = plugin.getSnapshotStore().listSnapshots(cid);
+                if (entries.isEmpty()) continue;
+                found = true;
+                Mini.send(sender, net.kyori.adventure.text.Component.text("--- Claim " + cid + " ---",
+                        net.kyori.adventure.text.format.NamedTextColor.GRAY));
+                sendSnapshots(sender, entries);
             }
-            java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm");
-            for (String cid : claimIds) {
-                java.util.List<codes.castled.gpexpansion.storage.ClaimSnapshotStore.SnapshotEntry> list = plugin.getSnapshotStore().listSnapshots(cid);
-                if (list.isEmpty()) continue;
-                Mini.send(sender, net.kyori.adventure.text.Component.text("--- Claim " + cid + " ---", net.kyori.adventure.text.format.NamedTextColor.GRAY));
-                Mini.send(sender, plugin.getMessages().get("snapshot.list-header", "{count}", String.valueOf(list.size())));
-                for (codes.castled.gpexpansion.storage.ClaimSnapshotStore.SnapshotEntry e : list) {
-                    Mini.send(sender, plugin.getMessages().get("snapshot.list-entry", "{id}", e.id, "{date}", sdf.format(new java.util.Date(e.created))));
-                }
-            }
+            if (!found) Mini.send(sender, plugin.getMessages().get("snapshot.list-empty"));
             return true;
         }
 
-        Optional<Object> explicitClaim = Optional.empty();
-        String explicitId = null;
-        if (rest.length >= 1 && !"remove".equals(action) && !"all".equalsIgnoreCase(rest[0])) {
-            Optional<Object> looked = gp.findClaimById(rest[0]);
-            if (looked.isPresent()) {
-                explicitClaim = looked;
-                explicitId = rest[0];
-            }
+        String explicitId = rest.length > 0 ? rest[0] : null;
+        Optional<Object> explicitClaim = explicitId == null ? Optional.empty() : gp.findClaimById(explicitId);
+        if (explicitId != null && explicitClaim.isEmpty()) {
+            Mini.send(sender, plugin.getMessages().get("claim.not-found", "{id}", explicitId));
+            return true;
         }
-
-        // For "list" with no claim ID: if not standing in a claim, treat as "list all" (no "provide id" message)
-        if ("list".equals(action) && rest.length == 0 && !explicitClaim.isPresent()) {
-            Optional<Object> atLoc = gp.getClaimAt(player.getLocation(), player);
-            if (!atLoc.isPresent()) {
-                java.util.List<String> claimIds = plugin.getSnapshotStore().listClaimIdsWithSnapshots();
-                if (claimIds.isEmpty()) {
-                    Mini.send(sender, plugin.getMessages().get("snapshot.list-empty"));
-                    return true;
-                }
-                java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm");
-                for (String cid : claimIds) {
-                    java.util.List<codes.castled.gpexpansion.storage.ClaimSnapshotStore.SnapshotEntry> list = plugin.getSnapshotStore().listSnapshots(cid);
-                    if (list.isEmpty()) continue;
-                    Mini.send(sender, net.kyori.adventure.text.Component.text("--- Claim " + cid + " ---", net.kyori.adventure.text.format.NamedTextColor.GRAY));
-                    Mini.send(sender, plugin.getMessages().get("snapshot.list-header", "{count}", String.valueOf(list.size())));
-                    for (codes.castled.gpexpansion.storage.ClaimSnapshotStore.SnapshotEntry e : list) {
-                        Mini.send(sender, plugin.getMessages().get("snapshot.list-entry", "{id}", e.id, "{date}", sdf.format(new java.util.Date(e.created))));
-                    }
-                }
-                return true;
-            }
-            // Standing in a claim: let resolveClaimContext resolve it (it also narrows to a subdivision)
-        }
-
-        Optional<ClaimContext> ctxOpt = resolveClaimContext(sender, player, explicitClaim, explicitId, false, true, false, "manage snapshots for");
-        if (!ctxOpt.isPresent()) return true;
+        Optional<ClaimContext> ctxOpt = resolveClaimContext(sender, player, explicitClaim, explicitId,
+                false, false, false, "manage snapshots for");
+        if (ctxOpt.isEmpty()) return true;
         ClaimContext ctx = ctxOpt.get();
         // Snapshots are keyed by the claim they cover, and rentals can target a subdivision,
         // so snapshot the resolved claim rather than collapsing to its parent.
         String claimId = ctx.claimId;
         Object claim = ctx.claim != null ? ctx.claim : ctx.mainClaim;
 
+        if (!access.canManage(claim)) {
+            Mini.send(sender, plugin.getMessages().get("claim.must-own-action", "{action}", "manage snapshots for"));
+            return true;
+        }
+
         if ("list".equals(action)) {
-            List<codes.castled.gpexpansion.storage.ClaimSnapshotStore.SnapshotEntry> list = plugin.getSnapshotStore().listSnapshots(claimId);
-            if (list.isEmpty()) {
-                Mini.send(sender, plugin.getMessages().get("snapshot.list-empty"));
-                return true;
-            }
-            Mini.send(sender, plugin.getMessages().get("snapshot.list-header", "{count}", String.valueOf(list.size())));
-            java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm");
-            for (codes.castled.gpexpansion.storage.ClaimSnapshotStore.SnapshotEntry e : list) {
-                Mini.send(sender, plugin.getMessages().get("snapshot.list-entry",
-                    "{id}", e.id, "{date}", sdf.format(new java.util.Date(e.created))));
-            }
+            sendSnapshots(sender, plugin.getSnapshotStore().listSnapshots(claimId));
             return true;
         }
 
@@ -3160,8 +3144,8 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
             final String finalClaimId = claimId;
             final Object finalClaim = claim;
             plugin.getSchedulerFacade().runAtLocation(loc, () -> {
-                codes.castled.gpexpansion.storage.ClaimSnapshotStore.SnapshotEntry entry =
-                    plugin.getSnapshotStore().createSnapshot(finalClaimId, finalClaim, world);
+                ClaimSnapshotStore.SnapshotEntry entry = access.canManage(finalClaim)
+                        ? plugin.getSnapshotStore().createSnapshot(finalClaimId, finalClaim, world) : null;
                 plugin.getSchedulerFacade().runAtEntity(player, () -> {
                     if (entry == null) {
                         Mini.send(sender, plugin.getMessages().get("snapshot.create-failed"));
@@ -4214,7 +4198,7 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
         if (args.length == 1) {
             // If they typed a full subcommand that has sub-options, return those (some servers pass only one arg)
             String first = (args[0] != null ? args[0].trim() : "").toLowerCase(Locale.ROOT);
-            if ("snapshot".equals(first) && sender.hasPermission(codes.castled.gpexpansion.storage.ClaimSnapshotStore.getPermission())) {
+            if ("snapshot".equals(first) && sender.hasPermission(ClaimSnapshotStore.getPermission())) {
                 return Arrays.asList("list", "remove", "create").stream().sorted().collect(Collectors.toList());
             }
             if ("evict".equals(first) && sender.hasPermission("griefprevention.evict")) {
@@ -4280,7 +4264,7 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
             if (sender.hasPermission("griefprevention.claim.cancelrent")) {
                 if (!allCommands.contains("cancelrent")) allCommands.add("cancelrent");
             }
-            if (sender.hasPermission(codes.castled.gpexpansion.storage.ClaimSnapshotStore.getPermission())) {
+            if (sender.hasPermission(ClaimSnapshotStore.getPermission())) {
                 if (!allCommands.contains("snapshot")) allCommands.add("snapshot");
             }
             if (sender.hasPermission("griefprevention.claim.gui.flags")) {
@@ -4520,7 +4504,7 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
                     if (args.length == 2) return Collections.singletonList("<description...>");
                     return new ArrayList<>();
                 case "snapshot":
-                    if (!sender.hasPermission(codes.castled.gpexpansion.storage.ClaimSnapshotStore.getPermission()))
+                    if (!sender.hasPermission(ClaimSnapshotStore.getPermission()))
                         return new ArrayList<>();
                     {
                         String firstSub = args.length >= 2 ? (args[1] != null ? args[1].trim() : "").toLowerCase(Locale.ROOT) : "";
@@ -4545,19 +4529,9 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
                         }
                         if (args.length == 2 && hasCreate)
                             return Collections.singletonList("[claimId]");
-                        // After "snapshot remove" or "snapshot remove <partial>": complete with all existing snapshot IDs
                         if (args.length >= 2 && hasRemove) {
                             String prefix = args.length >= 3 ? (args[2] != null ? args[2].trim() : "").toLowerCase(Locale.ROOT) : "";
-                            List<String> allIds = new ArrayList<>();
-                            for (String cid : plugin.getSnapshotStore().listClaimIdsWithSnapshots()) {
-                                for (codes.castled.gpexpansion.storage.ClaimSnapshotStore.SnapshotEntry e : plugin.getSnapshotStore().listSnapshots(cid)) {
-                                    if (e.id != null && !e.id.isEmpty() && e.id.toLowerCase(Locale.ROOT).startsWith(prefix))
-                                        allIds.add(e.id);
-                                }
-                            }
-                            allIds = allIds.stream().distinct().sorted(String.CASE_INSENSITIVE_ORDER).limit(100).collect(Collectors.toList());
-                            if (!allIds.isEmpty()) return allIds;
-                            return Collections.singletonList("<snapshotId>");
+                            return snapshotRemovalCompletions(sender, prefix);
                         }
                     }
                     return new ArrayList<>();

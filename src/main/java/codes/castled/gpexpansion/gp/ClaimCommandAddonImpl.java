@@ -294,18 +294,8 @@ public class ClaimCommandAddonImpl {
                 }
                 if (args != null && args.length >= 1 && "remove".equals(firstSubArg)) {
                     String prefix2 = (args.length >= 2 && args[1] != null ? args[1] : "").toLowerCase(Locale.ROOT);
-                    if (plugin.getSnapshotStore() != null) {
-                        java.util.List<String> allIds = new java.util.ArrayList<>();
-                        for (String cid : plugin.getSnapshotStore().listClaimIdsWithSnapshots()) {
-                            for (codes.castled.gpexpansion.storage.ClaimSnapshotStore.SnapshotEntry e : plugin.getSnapshotStore().listSnapshots(cid)) {
-                                if (e.id != null && !e.id.isEmpty() && e.id.toLowerCase(Locale.ROOT).startsWith(prefix2))
-                                    allIds.add(e.id);
-                            }
-                        }
-                        for (String id : allIds.stream().distinct().sorted(String.CASE_INSENSITIVE_ORDER).limit(100).collect(java.util.stream.Collectors.toList()))
-                            out.add(id);
-                    }
-                    if (out.isEmpty()) out.add("<snapshotId>");
+                    ClaimCommand command = plugin.getClaimCommand();
+                    if (command != null) out.addAll(command.snapshotRemovalCompletions(sender, prefix2));
                 }
                 if ("create".equals(firstSubArg) && args.length <= 2)
                     out.add("[claimId]");

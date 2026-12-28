@@ -120,7 +120,9 @@ Protect your rental and mailbox signs from unauthorized modification.
 - Automatic cleanup on sign removal
 
 ### Rental Restoration Snapshots
-Admins with `griefprevention.restoresnapshot` can save and restore claim block state for rentals. When a rental or eviction ends, the claim can be restored to a saved snapshot so the next renter sees the original build.
+Players with `griefprevention.restoresnapshot` can manage rental snapshots for their own claims and subdivisions. This permission defaults to operators. Grant `griefprevention.admin` as well for global access, including cleanup of snapshots for deleted claims. Claim trust alone does not grant access. Ownership changes apply to saved snapshots too.
+
+The same limits apply to `list all`, listing from wilderness, removal by ID and command suggestions. With restoration enabled, rental expiry or eviction restores the saved build for the next renter.
 
 - **Create** – Save the current claim blocks as a snapshot (e.g., before listing for rent)
 - **List** – View snapshots for a claim or for all claims
