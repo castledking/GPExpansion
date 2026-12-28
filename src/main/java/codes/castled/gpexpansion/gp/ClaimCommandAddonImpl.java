@@ -4,13 +4,15 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
 import codes.castled.gpexpansion.GPExpansionPlugin;
+import codes.castled.gpexpansion.command.ClaimCommand;
 import codes.castled.gpexpansion.waypoint.WaypointBarMode;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.lang.reflect.Method;
 import java.util.Locale;
 
 /**
@@ -19,84 +21,113 @@ import java.util.Locale;
  */
 public class ClaimCommandAddonImpl {
 
-    private static Object addonInstance;
-    private static boolean available;
-    private static GPExpansionPlugin pluginRef;
+    // One published binding. An old registry snapshot must never call a replacement plugin.
+    private record Registration(GPExpansionPlugin plugin, Object proxy, Method unregister) {}
+    private static volatile Registration registration;
 
-    public static void register(GPExpansionPlugin plugin) {
-        if (available) return;
-        pluginRef = plugin;
+    public static synchronized void register(GPExpansionPlugin plugin) {
+        if (registration != null) {
+            if (registration.plugin() == plugin) return;
+            unregister();
+        }
         try {
             Class<?> addonClass = Class.forName("com.griefprevention.api.ClaimCommandAddon");
+            if (!addonClass.isInterface()) return;
             Class<?> registryClass = Class.forName("com.griefprevention.api.ClaimCommandAddonRegistry");
-            Method registerMethod = registryClass.getMethod("register", addonClass);
-
-            addonInstance = java.lang.reflect.Proxy.newProxyInstance(
-                    addonClass.getClassLoader(),
-                    new Class<?>[]{addonClass},
-                    (proxy, method, args) -> {
-                        String name = method.getName();
-                        if ("getTabCompletions".equals(name)) {
-                            return getTabCompletions((CommandSender) args[0], (String) args[1], (String) args[2], (String[]) args[3]);
-                        }
-                        if ("getSubcommandCompletions".equals(name)) {
-                            return getSubcommandCompletions((CommandSender) args[0], (String) args[1]);
-                        }
-                        // GP3D may call a method to execute a subcommand (e.g. executeSubcommand(sender, rootCommand, subcommand, args))
-                        if (args != null && args.length >= 4 && (name.toLowerCase(Locale.ROOT).contains("execute") || name.toLowerCase(Locale.ROOT).contains("handle"))) {
-                            Object result = tryExecuteSnapshotSubcommand((CommandSender) args[0], (String) args[1], (String) args[2], (String[]) args[3]);
-                            if (result != null) return result;
-                        }
-                        // GP3D may ask whether we handle a subcommand (e.g. handlesSubcommand(rootCommand, subcommand))
-                        if (args != null && args.length >= 2 && name.toLowerCase(Locale.ROOT).contains("handles")) {
-                            String root = args[0] instanceof String ? (String) args[0] : null;
-                            String sub = args[1] instanceof String ? (String) args[1] : null;
-                            if ("claim".equalsIgnoreCase(root) && "snapshot".equalsIgnoreCase(sub))
-                                return Boolean.TRUE;
-                            return Boolean.FALSE;
-                        }
-                        // Default: return false for boolean return types to avoid unboxing NPE on unknown methods
-                        Class<?> retType = method.getReturnType();
-                        if (retType == boolean.class || retType == Boolean.class) return Boolean.FALSE;
-                        return null;
-                    });
-
-            registerMethod.invoke(null, addonInstance);
-            available = true;
+            Method unregister = registryClass.getMethod("unregister", addonClass);
+            Object proxy = Proxy.newProxyInstance(addonClass.getClassLoader(), new Class<?>[]{addonClass},
+                    ClaimCommandAddonImpl::invoke);
+            registryClass.getMethod("register", addonClass).invoke(null, proxy);
+            registration = new Registration(plugin, proxy, unregister);
             plugin.debug("Registered GP3D ClaimCommandAddon for enhanced tab completion and snapshot execution");
-        } catch (Throwable t) {
-            // GP3D addon API not present (vanilla GP or older GP3D)
+        } catch (ReflectiveOperationException | LinkageError | SecurityException ignored) {
+            // The addon API is optional on vanilla GP and older GP3D versions.
         }
     }
 
-    public static void unregister() {
-        if (!available) return;
+    public static synchronized void unregister() {
+        Registration old = registration;
+        if (old == null) return;
+        registration = null;
         try {
-            Class<?> registryClass = Class.forName("com.griefprevention.api.ClaimCommandAddonRegistry");
-            Method unregister = registryClass.getMethod("unregister", Class.forName("com.griefprevention.api.ClaimCommandAddon"));
-            unregister.invoke(null, addonInstance);
-        } catch (Throwable ignored) {}
-        available = false;
-        addonInstance = null;
-        pluginRef = null;
+            old.unregister().invoke(null, old.proxy());
+        } catch (ReflectiveOperationException | LinkageError | SecurityException ignored) {
+            // The host may already be disabled. The old proxy is inert either way.
+        }
     }
 
-    /**
-     * If GP3D delegated execution for "snapshot" subcommand, run our handler.
-     * Expects args = (CommandSender, rootCommand, subcommand, subcommandArgs).
-     * Returns Boolean true if we ran snapshot handling; null if we didn't handle it.
-     */
-    private static Object tryExecuteSnapshotSubcommand(CommandSender sender, String rootCommand, String subcommand, String[] subcommandArgs) {
-        if (pluginRef == null || !"claim".equalsIgnoreCase(rootCommand) || !"snapshot".equalsIgnoreCase(subcommand))
-            return null;
-        codes.castled.gpexpansion.command.ClaimCommand cmd = pluginRef.getClaimCommand();
-        if (cmd == null) return null;
-        String[] fullArgs = new String[1 + (subcommandArgs != null ? subcommandArgs.length : 0)];
+    private static Object invoke(Object proxy, Method method, Object[] args) {
+        String name = method.getName();
+        // Older GP3D registries call equals during both duplicate checks and removal.
+        if (method.getDeclaringClass() == Object.class) {
+            return switch (name) {
+                case "equals" -> proxy == args[0];
+                case "hashCode" -> System.identityHashCode(proxy);
+                case "toString" -> "GPExpansion ClaimCommandAddon";
+                default -> null;
+            };
+        }
+
+        Registration current = registration;
+        if (current != null && current.proxy() == proxy) {
+            if ("getTabCompletions".equals(name)) {
+                return getTabCompletions(current.plugin(), (CommandSender) args[0], (String) args[1],
+                        (String) args[2], (String[]) args[3]);
+            }
+            if ("getSubcommandCompletions".equals(name)) {
+                return getSubcommandCompletions((CommandSender) args[0], (String) args[1]);
+            }
+            if ("handleSubcommand".equals(name) && args != null && args.length == 1 && args[0] != null) {
+                return handleContext(current.plugin(), args[0]);
+            }
+            // Preserve the older positional callback convention.
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (args != null && args.length >= 4 && (lower.contains("execute") || lower.contains("handle"))
+                    && args[0] instanceof CommandSender sender && args[1] instanceof String root
+                    && args[2] instanceof String sub && isSnapshot(root, sub)
+                    && (args[3] == null || args[3] instanceof String[])) {
+                return handleSnapshot(current.plugin(), sender, (String[]) args[3]);
+            }
+            if (args != null && args.length >= 2 && lower.contains("handles")) {
+                return args[0] instanceof String root && args[1] instanceof String sub && isSnapshot(root, sub);
+            }
+        }
+
+        Class<?> type = method.getReturnType();
+        if (type == boolean.class || type == Boolean.class) return false;
+        if (type == List.class) return Collections.emptyList();
+        return null;
+    }
+
+    private static boolean handleContext(GPExpansionPlugin plugin, Object context) {
+        // Vanilla GP and older GP3D versions may lack ClaimCommandContext.
+        Class<?> type = context.getClass();
+        CommandSender sender;
+        String[] tail;
+        try {
+            String root = (String) type.getMethod("getRootCommand").invoke(context);
+            String sub = (String) type.getMethod("getSubcommand").invoke(context);
+            if (!isSnapshot(root, sub)) return false;
+            sender = (CommandSender) type.getMethod("getSender").invoke(context);
+            tail = (String[]) type.getMethod("getArgs").invoke(context);
+        } catch (ReflectiveOperationException | ClassCastException ignored) {
+            return false;
+        }
+        return sender != null && handleSnapshot(plugin, sender, tail);
+    }
+
+    private static boolean isSnapshot(String root, String sub) {
+        return "claim".equalsIgnoreCase(root) && "snapshot".equalsIgnoreCase(sub);
+    }
+
+    private static boolean handleSnapshot(GPExpansionPlugin plugin, CommandSender sender, String[] tail) {
+        ClaimCommand cmd = plugin.getClaimCommand();
+        if (cmd == null) return false;
+        String[] fullArgs = new String[1 + (tail == null ? 0 : tail.length)];
         fullArgs[0] = "snapshot";
-        if (subcommandArgs != null && subcommandArgs.length > 0)
-            System.arraycopy(subcommandArgs, 0, fullArgs, 1, subcommandArgs.length);
+        if (tail != null) System.arraycopy(tail, 0, fullArgs, 1, tail.length);
         cmd.run(sender, "claim", "claim", fullArgs);
-        return Boolean.TRUE;
+        return true;
     }
 
     /**
@@ -105,7 +136,8 @@ public class ClaimCommandAddonImpl {
      * use subcommand="snapshot", args=["list", ""]) so that sub-args for subcommands are addon-able.
      * If GP3D sometimes passes the subcommand as args[0], we normalize so logic uses only args after the subcommand.
      */
-    private static List<String> getTabCompletions(CommandSender sender, String rootCommand, String subcommand, String[] args) {
+    private static List<String> getTabCompletions(GPExpansionPlugin plugin, CommandSender sender,
+                                                   String rootCommand, String subcommand, String[] args) {
         if (!"claim".equalsIgnoreCase(rootCommand)) return Collections.emptyList();
         if (!(sender instanceof Player)) return Collections.emptyList();
 
@@ -262,10 +294,10 @@ public class ClaimCommandAddonImpl {
                 }
                 if (args != null && args.length >= 1 && "remove".equals(firstSubArg)) {
                     String prefix2 = (args.length >= 2 && args[1] != null ? args[1] : "").toLowerCase(Locale.ROOT);
-                    if (pluginRef != null) {
+                    if (plugin.getSnapshotStore() != null) {
                         java.util.List<String> allIds = new java.util.ArrayList<>();
-                        for (String cid : pluginRef.getSnapshotStore().listClaimIdsWithSnapshots()) {
-                            for (codes.castled.gpexpansion.storage.ClaimSnapshotStore.SnapshotEntry e : pluginRef.getSnapshotStore().listSnapshots(cid)) {
+                        for (String cid : plugin.getSnapshotStore().listClaimIdsWithSnapshots()) {
+                            for (codes.castled.gpexpansion.storage.ClaimSnapshotStore.SnapshotEntry e : plugin.getSnapshotStore().listSnapshots(cid)) {
                                 if (e.id != null && !e.id.isEmpty() && e.id.toLowerCase(Locale.ROOT).startsWith(prefix2))
                                     allIds.add(e.id);
                             }
@@ -275,7 +307,7 @@ public class ClaimCommandAddonImpl {
                     }
                     if (out.isEmpty()) out.add("<snapshotId>");
                 }
-                if (args != null && args.length >= 1 && "create".equals(firstSubArg) && args.length == 1)
+                if ("create".equals(firstSubArg) && args.length <= 2)
                     out.add("[claimId]");
                 break;
             default:
