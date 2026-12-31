@@ -1,5 +1,6 @@
 package codes.castled.gpexpansion.util;
 
+import codes.castled.gpexpansion.scheduler.SchedulerAdapter;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
@@ -105,6 +106,22 @@ public final class SafeTeleportUtil {
     private SafeTeleportUtil() {
     }
 
+    /**
+     * Whether this thread may read blocks in the given column. On Folia, reads outside the
+     * owning region throw, so search code treats unowned columns as unsafe instead of
+     * touching them; callers that need a result must dispatch to the owning region first.
+     * Always true off Folia, preserving the single-threaded behavior exactly.
+     */
+    private static boolean ownedByCurrentRegion(World world, int x, int z) {
+        return !SchedulerAdapter.isFolia()
+            || SchedulerAdapter.isOwnedByCurrentRegion(new Location(world, x, 0, z));
+    }
+
+    /** Block type at a position, or null when the column is not readable from this thread. */
+    private static Material blockType(World world, int x, int y, int z) {
+        return ownedByCurrentRegion(world, x, z) ? world.getBlockAt(x, y, z).getType() : null;
+    }
+
     private static boolean isHollow(Material mat) {
         if (HOLLOW_BY_NAME.contains(mat)) return true;
         String name = mat.name();
@@ -133,12 +150,12 @@ public final class SafeTeleportUtil {
 
     /** Block a player can occupy: hollow, and not a fluid they would be standing in. */
     private static boolean isOpenSpace(Material mat) {
-        return isHollow(mat) && !mat.name().contains("WATER") && !LAVA_TYPES.contains(mat);
+        return mat != null && isHollow(mat) && !mat.name().contains("WATER") && !LAVA_TYPES.contains(mat);
     }
 
     /** Block a player can stand on top of. */
     private static boolean isValidGround(World world, int y, Material mat) {
-        return !isHollow(mat)
+        return mat != null && !isHollow(mat)
             && !LAVA_TYPES.contains(mat)
             && !DAMAGING_TYPES.contains(mat)
             && !mat.name().contains("WATER")
@@ -155,6 +172,12 @@ public final class SafeTeleportUtil {
      * roof the ground is often packed straight up against the slab, and the space above it is solid.
      */
     public static int getHighestTeleportY(World world, int x, int z) {
+        if (!ownedByCurrentRegion(world, x, z)) {
+            // Cannot inspect the column from this thread on Folia. Hand back the
+            // ceiling limit as a conservative start point; callers that teleport
+            // must resolve the real Y on the owning region instead.
+            return getCeilingLimit(world);
+        }
         if (!hasCeiling(world)) {
             return world.getHighestBlockYAt(x, z) + 1;
         }
@@ -164,14 +187,14 @@ public final class SafeTeleportUtil {
         int firstGroundBelowRoof = Integer.MIN_VALUE;
 
         for (int y = limit - 2; y >= minY; y--) {
-            Material mat = world.getBlockAt(x, y, z).getType();
+            Material mat = blockType(world, x, y, z);
             if (!isValidGround(world, y, mat)) continue;
             if (firstGroundBelowRoof == Integer.MIN_VALUE) {
                 firstGroundBelowRoof = y;
             }
             // Two open blocks above the ground, or the player ends up inside the roof slab
-            if (isOpenSpace(world.getBlockAt(x, y + 1, z).getType())
-                && isOpenSpace(world.getBlockAt(x, y + 2, z).getType())) {
+            if (isOpenSpace(blockType(world, x, y + 1, z))
+                && isOpenSpace(blockType(world, x, y + 2, z))) {
                 return y + 1;
             }
         }
@@ -184,6 +207,9 @@ public final class SafeTeleportUtil {
     }
 
     public static boolean isBlockUnsafe(World world, int x, int y, int z) {
+        if (!ownedByCurrentRegion(world, x, z)) {
+            return true;
+        }
         if (y < world.getMinHeight()) {
             return true;
         }
@@ -221,6 +247,9 @@ public final class SafeTeleportUtil {
     }
 
     public static boolean isBlockAboveAir(World world, int x, int y, int z) {
+        if (!ownedByCurrentRegion(world, x, z)) {
+            return true;
+        }
         return y <= world.getMinHeight() || isHollow(world.getBlockAt(x, y - 1, z).getType());
     }
 
@@ -234,6 +263,9 @@ public final class SafeTeleportUtil {
         }
 
         World world = loc.getWorld();
+        if (!ownedByCurrentRegion(world, loc.getBlockX(), loc.getBlockZ())) {
+            return null;
+        }
         int worldMinY = world.getMinHeight();
         int worldMaxY = world.getMaxHeight();
 
@@ -261,7 +293,7 @@ public final class SafeTeleportUtil {
         // Must skip: lava, air, water, damaging blocks
         int safeGroundY = -1;
         for (int checkY = y - 1; checkY >= worldMinY; checkY--) {
-            Material checkBlock = world.getBlockAt(x, checkY, z).getType();
+            Material checkBlock = blockType(world, x, checkY, z);
             // Must be solid, not dangerous, and not part of the roof slab - roof bedrock
             // is skipped so the scan keeps falling to the real terrain below it
             if (isValidGround(world, checkY, checkBlock)) {
@@ -341,7 +373,10 @@ public final class SafeTeleportUtil {
         if (loc == null || loc.getWorld() == null) {
             return false;
         }
-        
+        if (!ownedByCurrentRegion(loc.getWorld(), loc.getBlockX(), loc.getBlockZ())) {
+            return false;
+        }
+
         World world = loc.getWorld();
         int x = loc.getBlockX();
         int y = loc.getBlockY();

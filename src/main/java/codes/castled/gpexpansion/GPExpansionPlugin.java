@@ -184,6 +184,7 @@ public final class GPExpansionPlugin extends JavaPlugin {
         confirmationService = new codes.castled.gpexpansion.confirm.ConfirmationService(this);
 
         // Register before the normal sign listeners so selection clicks are consumed first.
+        Bukkit.getPluginManager().registerEvents(new codes.castled.gpexpansion.listener.ClaimProviderListener(this), this);
         signMoveManager = new SignMoveManager(this);
         Bukkit.getPluginManager().registerEvents(signMoveManager, this);
         if (signMoveManager.registerSignOpenHook()) {

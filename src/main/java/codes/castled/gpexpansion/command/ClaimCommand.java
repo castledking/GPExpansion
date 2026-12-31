@@ -743,61 +743,41 @@ public class ClaimCommand implements CommandExecutor, TabCompleter {
             String[] passArgs = java.util.Arrays.copyOf(args, args.length - 1);
             String finalBaseCmd = base;
             
-            // Run the claim lookup and command execution on the global scheduler
-            Runnable task = () -> {
-                try {
-                    java.util.Optional<Object> claimOpt = gp.findClaimById(possibleId);
-                    if (!claimOpt.isPresent()) {
-                        Mini.send(sender, plugin.getMessages().get("claim.not-found", "{id}", possibleId));
-                        return;
-                    }
-                    
-                    Object claim = claimOpt.get();
-                    java.util.Optional<org.bukkit.Location> centerOpt = gp.getClaimCenter(claim);
-                    if (!centerOpt.isPresent()) {
-                        Mini.send(sender, plugin.getMessages().get("claim.teleport-safe-location-fail", "{id}", possibleId));
-                        return;
-                    }
-                    
-                    // Now execute the command on the player's thread
-                    Runnable playerTask = () -> {
-                        org.bukkit.Location original = player.getLocation();
-plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
-
-                        // Execute the command with the player as the sender
-                        String cmd = finalBaseCmd;
-                        if (passArgs.length > 0) {
-                            cmd += " " + String.join(" ", passArgs);
-                        }
-                        
-                        boolean ok = Bukkit.dispatchCommand(sender, cmd);
-                        if (!ok) {
-                            Mini.send(sender, plugin.getMessages().get("commands.exec-failed", "{command}", "/" + finalBaseCmd));
-                        } else {
-                            maybeTrackTrustedPlayerChange(player, finalBaseCmd, passArgs, possibleId);
-                        }
-                        
-                        // Teleport back
-                        plugin.getSchedulerFacade().teleportEntity(player, original);
-                    };
-                    
-                    if (isFolia()) {
-                        SchedulerAdapter.runEntity(plugin, player, playerTask, null);
-                    } else {
-                        Bukkit.getScheduler().runTask(plugin, playerTask);
-                    }
-                } catch (Exception e) {
-                    Mini.send(sender, plugin.getMessages().get("commands.exec-error", "{error}", e.getMessage()));
-                    e.printStackTrace();
-                }
-            };
-            
-            if (isFolia()) {
-                // Run on global region for claim lookup
-                SchedulerAdapter.runGlobalRegion(plugin, task);
-            } else {
-                Bukkit.getScheduler().runTaskAsynchronously(plugin, task);
+            Optional<Object> claim = gp.findClaimById(possibleId);
+            if (claim.isEmpty()) {
+                Mini.send(sender, plugin.getMessages().get("claim.not-found", "{id}", possibleId));
+                return true;
             }
+            Location center = gp.getClaimCenterXZ(claim.get()).orElse(null);
+            if (center == null) {
+                Mini.send(sender, plugin.getMessages().get("claim.teleport-safe-location-fail", "{id}", possibleId));
+                return true;
+            }
+            var scheduler = plugin.getSchedulerFacade();
+            scheduler.runAtLocation(center, () -> {
+                center.setY(SafeTeleportUtil.getHighestTeleportY(center.getWorld(), center.getBlockX(), center.getBlockZ()));
+                scheduler.runAtEntity(player, () -> {
+                    Location original = player.getLocation();
+                    scheduler.teleportPlayer(player, center, arrived -> {
+                        if (!arrived || !sameBlockLocation(player.getLocation(), center)) {
+                            Mini.send(sender, plugin.getMessages().get("commands.exec-failed", "{command}", "/" + finalBaseCmd));
+                            return;
+                        }
+                        try {
+                            String commandLine = passArgs.length == 0 ? finalBaseCmd : finalBaseCmd + " " + String.join(" ", passArgs);
+                            if (Bukkit.dispatchCommand(sender, commandLine)) {
+                                maybeTrackTrustedPlayerChange(player, finalBaseCmd, passArgs, possibleId);
+                            } else {
+                                Mini.send(sender, plugin.getMessages().get("commands.exec-failed", "{command}", "/" + finalBaseCmd));
+                            }
+                        } finally {
+                            scheduler.teleportPlayer(player, original, returned -> {
+                                if (!returned) Mini.send(player, plugin.getMessages().get("claim.teleport-no-location", "{id}", possibleId));
+                            });
+                        }
+                    });
+                });
+            });
             return true;
         }
         try {
@@ -3209,13 +3189,16 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
 
     private void completeClaimTeleport(CommandSender sender, Player targetPlayer, String claimId, Location destination) {
         spawnClaimTeleportParticles(targetPlayer.getLocation());
-        plugin.getSchedulerFacade().teleportEntity(targetPlayer, destination);
-        playConfiguredSound(targetPlayer, plugin.getConfigManager().getClaimTeleportCompleteSound());
-        spawnClaimTeleportParticles(destination);
-        if (sender == targetPlayer) {
-            applyClaimTeleportCooldown(targetPlayer);
-        }
-        sendTeleportMessages(sender, targetPlayer, claimId);
+        plugin.getSchedulerFacade().teleportPlayer(targetPlayer, destination, success -> {
+            if (!success) {
+                Mini.send(sender, plugin.getMessages().get("claim.teleport-no-location", "{id}", claimId));
+                return;
+            }
+            playConfiguredSound(targetPlayer, plugin.getConfigManager().getClaimTeleportCompleteSound());
+            spawnClaimTeleportParticles(targetPlayer.getLocation());
+            if (sender == targetPlayer) applyClaimTeleportCooldown(targetPlayer);
+            sendTeleportMessages(sender, targetPlayer, claimId);
+        });
     }
 
     private void queueClaimTeleport(CommandSender sender, Player targetPlayer, String claimId, Location destination) {
@@ -3342,19 +3325,6 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
         return true;
     }
 
-    private boolean needsUnsafeTeleportConfirmation(CommandSender sender, Player targetPlayer, String claimId, Location requested, Location resolved) {
-        if (sender != targetPlayer) return false;
-        if (plugin.getConfigManager().isClaimTeleportStaffIgnoreUnsafeLocation()) {
-            GameMode mode = targetPlayer.getGameMode();
-            if (mode == GameMode.CREATIVE || mode == GameMode.SPECTATOR) return false;
-        }
-        if (!plugin.getConfigManager().isClaimTeleportUnsafeConfirmationEnabled()) return false;
-        if (!plugin.getConfigManager().isClaimTeleportNearbyFallbackAllowed()) return false;
-        if (SafeTeleportUtil.isLocationSafeForSpawn(requested)) return false;
-        if (sameBlockLocation(requested, resolved)) return false;
-        return !hasConfirmedUnsafeTeleport(sender, claimId);
-    }
-
     private boolean sameBlockLocation(Location left, Location right) {
         if (left == null || right == null || left.getWorld() == null || right.getWorld() == null) return false;
         return left.getWorld().equals(right.getWorld())
@@ -3363,42 +3333,45 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
             && left.getBlockZ() == right.getBlockZ();
     }
 
-    private boolean queueResolvedClaimTeleport(CommandSender sender, Player targetPlayer, String claimId, Object claim, Location requested, int claimSearchRadius) {
-        if (plugin.getConfigManager().isClaimTeleportStaffIgnoreUnsafeLocation()) {
-            GameMode mode = targetPlayer.getGameMode();
-            if (mode == GameMode.CREATIVE || mode == GameMode.SPECTATOR) {
-                queueClaimTeleport(sender, targetPlayer, claimId, requested);
-                return true;
-            }
-        }
-        Location destination = requested;
-        if (plugin.getConfigManager().isClaimTeleportSafeLocationEnabled()) {
-            if (!plugin.getConfigManager().isClaimTeleportNearbyFallbackAllowed()) {
-                if (!SafeTeleportUtil.isLocationSafeForSpawn(requested)) {
-                    Mini.send(sender, plugin.getMessages().get("claim.teleport-unsafe", "{id}", claimId));
-                    return false;
-                }
-                destination = new Location(requested.getWorld(), requested.getBlockX() + 0.5, requested.getBlockY(), requested.getBlockZ() + 0.5, requested.getYaw(), requested.getPitch());
-            } else {
-                int[] bounds = buildTeleportSearchBounds(requested, claim, claimSearchRadius);
-                destination = SafeTeleportUtil.getSafeDestination(requested, bounds);
-                if (destination == null) {
-                    Mini.send(sender, plugin.getMessages().get("claim.teleport-unsafe", "{id}", claimId));
-                    return false;
-                }
-                if (needsUnsafeTeleportConfirmation(sender, targetPlayer, claimId, requested, destination)) {
-                    pendingUnsafeClaimTeleports.put(((Player) sender).getUniqueId(),
-                        new PendingUnsafeClaimTeleport(claimId, System.currentTimeMillis() + UNSAFE_TELEPORT_CONFIRM_WINDOW_MS));
-                    Mini.send(sender, plugin.getMessages().get("claim.teleport-unsafe-confirm", "{id}", claimId));
-                    return false;
-                }
-            }
+    /** Resolve blocks only on the destination region. Player checks and confirmations run on the entity. */
+    private void resolveClaimTeleport(CommandSender sender, Player target, String claimId, Object claim,
+                                      Location requested, int radius) {
+        var config = plugin.getConfigManager();
+        boolean checkSafety = config.isClaimTeleportSafeLocationEnabled();
+        boolean unsafe = checkSafety && !SafeTeleportUtil.isLocationSafeForSpawn(requested);
+        Location resolved;
+        if (!checkSafety) {
+            resolved = requested;
+        } else if (config.isClaimTeleportNearbyFallbackAllowed()) {
+            resolved = SafeTeleportUtil.getSafeDestination(requested, buildTeleportSearchBounds(requested, claim, radius));
+        } else {
+            resolved = unsafe ? null : new Location(requested.getWorld(), requested.getBlockX() + 0.5,
+                    requested.getBlockY(), requested.getBlockZ() + 0.5, requested.getYaw(), requested.getPitch());
         }
 
-        queueClaimTeleport(sender, targetPlayer, claimId, destination);
-        return true;
+        plugin.getSchedulerFacade().runAtEntity(target, () -> {
+            if (config.isClaimTeleportStaffIgnoreUnsafeLocation()) {
+                GameMode mode = target.getGameMode();
+                if (mode == GameMode.CREATIVE || mode == GameMode.SPECTATOR) {
+                    queueClaimTeleport(sender, target, claimId, requested);
+                    return;
+                }
+            }
+            if (resolved == null) {
+                Mini.send(sender, plugin.getMessages().get("claim.teleport-unsafe", "{id}", claimId));
+                return;
+            }
+            if (sender == target && unsafe && config.isClaimTeleportUnsafeConfirmationEnabled()
+                    && !sameBlockLocation(requested, resolved) && !hasConfirmedUnsafeTeleport(sender, claimId)) {
+                pendingUnsafeClaimTeleports.put(target.getUniqueId(),
+                        new PendingUnsafeClaimTeleport(claimId, System.currentTimeMillis() + UNSAFE_TELEPORT_CONFIRM_WINDOW_MS));
+                Mini.send(sender, plugin.getMessages().get("claim.teleport-unsafe-confirm", "{id}", claimId));
+                return;
+            }
+            queueClaimTeleport(sender, target, claimId, resolved);
+        });
     }
-    
+
     // /claim tp|teleport <claimId> [player]
     private boolean handleTeleport(CommandSender sender, String[] args) {
         return handleTeleport(sender, args, false);
@@ -3464,42 +3437,22 @@ plugin.getSchedulerFacade().teleportEntity(player, centerOpt.get());
     }
 
     private void beginClaimTeleport(CommandSender sender, Player targetPlayer, Object claim, String claimId) {
-        claimId = gp.getClaimId(claim).orElse(claimId);
-        
-        // Get claim bounds for safe teleport search
-        int searchRadius = gp.getClaimSearchRadius(claim);
-        
-        // Get teleport location - prefer custom spawn, fallback to claim center
-        Optional<Location> spawnOpt = plugin.getClaimDataStore().getSpawn(claimId);
-        
-        final Player finalTarget = targetPlayer;
-        final String finalClaimId = claimId;
-        final CommandSender finalSender = sender;
-        
-        if (spawnOpt.isPresent()) {
-            Location teleportLoc = spawnOpt.get();
-            queueResolvedClaimTeleport(finalSender, finalTarget, finalClaimId, claim, teleportLoc, searchRadius);
-        } else {
-            // Use claim center as fallback - need to get Y on correct region thread
-            Optional<Location> centerXZOpt = gp.getClaimCenterXZ(claim);
-            if (!centerXZOpt.isPresent()) {
-                Mini.send(sender, plugin.getMessages().get("claim.teleport-no-location", "{id}", claimId));
-                return;
-            }
-            Location centerXZ = centerXZOpt.get();
-            
-            final int finalSearchRadius = searchRadius;
-            final Object finalClaim = claim;
-            
-            // Schedule on target region to get highest Y and teleport
-            codes.castled.gpexpansion.scheduler.SchedulerAdapter.runAtLocation(plugin, centerXZ, () -> {
-                int y = SafeTeleportUtil.getHighestTeleportY(centerXZ.getWorld(), centerXZ.getBlockX(), centerXZ.getBlockZ());
-                Location teleportLoc = new Location(centerXZ.getWorld(), centerXZ.getX(), y, centerXZ.getZ());
-                queueResolvedClaimTeleport(finalSender, finalTarget, finalClaimId, finalClaim, teleportLoc, finalSearchRadius);
-            });
+        String id = gp.getClaimId(claim).orElse(claimId);
+        int radius = gp.getClaimSearchRadius(claim);
+        Optional<Location> spawn = plugin.getClaimDataStore().getSpawn(id);
+        Location at = spawn.or(() -> gp.getClaimCenterXZ(claim)).map(Location::clone).orElse(null);
+        if (at == null || at.getWorld() == null) {
+            Mini.send(sender, plugin.getMessages().get("claim.teleport-no-location", "{id}", id));
+            return;
         }
+        SchedulerAdapter.runAtLocation(plugin, at, () -> {
+            if (spawn.isEmpty()) {
+                at.setY(SafeTeleportUtil.getHighestTeleportY(at.getWorld(), at.getBlockX(), at.getBlockZ()));
+            }
+            resolveClaimTeleport(sender, targetPlayer, id, claim, at, radius);
+        });
     }
-    
+
     /**
      * Find a claim by its custom name.
      * Supports "playerName:claimName" syntax (gated behind teleport.other).

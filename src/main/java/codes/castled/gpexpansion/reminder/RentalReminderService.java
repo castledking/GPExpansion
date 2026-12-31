@@ -241,7 +241,8 @@ public class RentalReminderService {
             var claimOpt = gp.findClaimById(claimId);
             if (claimOpt.isPresent()) {
                 Object claim = claimOpt.get();
-                var locationOpt = gp.getClaimCenter(claim);
+                // Only X/Z are formatted; the XZ variant avoids reading blocks off-region.
+                var locationOpt = gp.getClaimCenterXZ(claim);
                 if (locationOpt.isPresent()) {
                     Location loc = locationOpt.get();
                     return String.format("x%d,z%d", loc.getBlockX(), loc.getBlockZ());
