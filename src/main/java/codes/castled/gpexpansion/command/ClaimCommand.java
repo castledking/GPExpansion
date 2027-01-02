@@ -36,11 +36,13 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
@@ -184,59 +186,27 @@ public class ClaimCommand implements CommandExecutor, TabCompleter {
         }
     }
 
-    /** Subcommands we handle - used when sharing /claim with GP3D (only intercept these) */
-    public static final java.util.Set<String> HANDLED_SUBCOMMANDS = java.util.Collections.unmodifiableSet(
-            new java.util.HashSet<>(Arrays.asList(
-            "!", "gui", "menu", "info", "name", "color", "list", "create", "adminlist", "tp", "teleport", "setspawn", "global", "globallist", "market", "shop", "listed", "removelisting", "icon", "desc", "flags", "options", "bar", "resize", "map", "fly", "movesign",
-            // Mapped GP commands (exact set requested)
-            "abandon",           // -> abandonclaim
-            "abandonall",        // -> abandonallclaims
-            "explosions",        // -> claimexplosions
-            "trust",             // -> trust
-            "untrust",           // -> untrust (supports 'all')
-            "accesstrust",       // -> accesstrust
-            "containertrust",    // -> containertrust
-            "subdivideclaim",    // -> subdivideclaims
-            "3dsubdivideclaim",  // -> 3dsubdivideclaims
-            "restrictsubclaim",  // -> restrictsubclaim
-            "basic",             // -> basicclaims
-            "permissiontrust",   // -> permissiontrust
-            "expand",            // legacy alias -> resize
-            "abandonall",        // -> abandonallclaims
-            "transfer",          // -> transfer (wraps GP's transferclaim and adds ID support)
-            "rentalsignconfirm",
-            "evict",             // -> evict player from rental
-            "cancelrent",        // -> renter forfeits their rental
-            "collectrent",       // -> collect pending rental payments
-            "snapshot",          // -> snapshot list|remove|create [id]
-            // Moderation placeholders
-            "ban", "unban", "banlist"
-    )));
+    private static final List<String> GP_COMMANDS = List.of(
+            "list", "create", "trust", "untrust", "accesstrust", "containertrust", "permissiontrust",
+            "abandon", "abandonall", "transfer", "subdivideclaim", "3dsubdivideclaim",
+            "restrictsubclaim", "basic", "explosions");
 
-    private static final List<String> SUBS = Arrays.asList(
-            // Our features
-            "!", "gui", "menu", "info", "name", "color", "list", "create", "adminlist", "tp", "teleport", "setspawn", "global", "globallist", "market", "shop", "listed", "removelisting", "icon", "desc", "flags", "options", "bar", "resize", "map", "fly", "movesign",
-            // Mapped GP commands (exact set requested)
-            "abandon",           // -> abandonclaim
-            "abandonall",        // -> abandonallclaims
-            "explosions",        // -> claimexplosions
-            "trust",             // -> trust
-            "untrust",           // -> untrust (supports 'all')
-            "accesstrust",       // -> accesstrust
-            "containertrust",    // -> containertrust
-            "subdivideclaim",    // -> subdivideclaims
-            "3dsubdivideclaim",  // -> 3dsubdivideclaims
-            "restrictsubclaim",  // -> restrictsubclaim
-            "basic",             // -> basicclaims
-            "permissiontrust",   // -> permissiontrust
-            "transfer",          // -> transfer
-            "rentalsignconfirm",
-            "evict",
-            "cancelrent",
-            "collectrent",
-            "snapshot",
-            "ban", "unban", "banlist"
-    );
+    /** Literal /claim also accepts mapped GP commands and internal confirmation actions. */
+    public static final Set<String> HANDLED_SUBCOMMANDS;
+
+    static {
+        Set<String> handled = new HashSet<>(ClaimAddonCommands.names());
+        handled.addAll(GP_COMMANDS);
+        handled.add("expand");
+        handled.add("rentalsignconfirm");
+        HANDLED_SUBCOMMANDS = Set.copyOf(handled);
+    }
+
+    private List<String> availableCommands(CommandSender sender) {
+        List<String> names = ClaimAddonCommands.names(plugin, sender);
+        if (sender.hasPermission("griefprevention.claims")) names.addAll(GP_COMMANDS);
+        return names;
+    }
 
     // Color code to permission name mapping
     private static final java.util.Map<Character, String> COLOR_PERMISSIONS = new java.util.HashMap<>();
@@ -443,7 +413,7 @@ public class ClaimCommand implements CommandExecutor, TabCompleter {
             }
             Mini.send(sender, plugin.getMessages().get("commands.claim-usage",
                 "{label}", label,
-                "{subs}", String.join("|", SUBS)));
+                "{subs}", String.join("|", availableCommands(sender))));
             return true;
         }
         String sub = args[0].toLowerCase(Locale.ROOT);
@@ -839,7 +809,7 @@ public class ClaimCommand implements CommandExecutor, TabCompleter {
         if (args.length > 0) {
             Mini.send(sender, plugin.getMessages().get("commands.claim-usage",
                     "{label}", "claim",
-                    "{subs}", String.join("|", SUBS)));
+                    "{subs}", String.join("|", availableCommands(sender))));
             return true;
         }
 
@@ -1510,6 +1480,19 @@ public class ClaimCommand implements CommandExecutor, TabCompleter {
     /** Minecraft's 16 named colours, which are exactly Adventure's named colours. */
     static final List<String> WAYPOINT_COLOR_NAMES = List.copyOf(
             net.kyori.adventure.text.format.NamedTextColor.NAMES.keys());
+
+    /** Both the GP3D addon and standalone /claim pass only the arguments after color. */
+    public static List<String> completeColor(CommandSender sender, String[] args) {
+        if (!(sender instanceof Player) || !sender.hasPermission("griefprevention.claim.color")) return List.of();
+        if (args != null && args.length > 1) {
+            return args.length == 2 && args[1].isEmpty() && sender.hasPermission("griefprevention.claim.color.other")
+                    ? List.of("[claimId]") : List.of();
+        }
+        String prefix = args == null || args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
+        List<String> colors = new ArrayList<>(WAYPOINT_COLOR_NAMES);
+        colors.add("reset");
+        return colors.stream().filter(color -> color.startsWith(prefix)).sorted().toList();
+    }
 
     /**
      * A colour the player may set: one of the 16 named colours, or a hex value
@@ -3914,81 +3897,6 @@ public class ClaimCommand implements CommandExecutor, TabCompleter {
         }
     }
     
-    /**
-     * Get list of player-commands from config that the sender has permission for
-     */
-    private List<String> getAvailablePlayerCommands(CommandSender sender) {
-        List<String> playerCommands = plugin.getConfig().getStringList("player-commands");
-        List<String> available = new ArrayList<>();
-        
-        for (String perm : playerCommands) {
-            String fullPerm = "griefprevention." + perm;
-            if (sender.hasPermission(fullPerm)) {
-                // Map permission to command name
-                String commandName = mapPermissionToCommand(perm);
-                if (commandName != null && !available.contains(commandName)) {
-                    available.add(commandName);
-                }
-            }
-        }
-        
-        return available;
-    }
-    
-    /**
-     * Map permission name to command subcommand name
-     * Returns the subcommand name if it's a /claim subcommand, null otherwise
-     */
-    private String mapPermissionToCommand(String permission) {
-        // Map permissions to their command names
-        // Some permissions don't directly map to commands (like color/format permissions)
-        // Only return commands that are actual subcommands
-        
-        if (permission.equals("claims")) return null; // Base permission, not a subcommand
-        
-        // Direct mappings for claim.* permissions
-        if (permission.startsWith("claim.")) {
-            String sub = permission.substring("claim.".length());
-            
-            // Direct subcommand mappings
-            if (sub.equals("name")) return "name";
-            if (sub.equals("color")) return "color";
-            if (sub.equals("description")) return "desc";
-            if (sub.equals("icon")) return "icon";
-            if (sub.equals("ban")) return "ban";
-            if (sub.equals("unban")) return "unban";
-            if (sub.equals("banlist")) return "banlist";
-            if (sub.equals("teleport")) return "tp";
-            if (sub.equals("setspawn")) return "setspawn";
-            if (sub.equals("toggleglobal")) return "global";
-            if (sub.equals("cancelrent")) return "cancelrent";
-            
-            // GUI commands
-            if (sub.equals("gui.globallist")) return "globallist";
-            if (sub.equals("gui.setclaimflag.own")) return null; // GUI command, not tab-completed
-            if (sub.equals("gui.flags")) return "flags";
-            if (sub.equals("gui.options")) return "options";
-            
-            // Color/format permissions don't map to commands (used for name/desc formatting)
-            if (sub.startsWith("color.") || sub.startsWith("format.")) return null;
-            
-            // .anywhere and .other are permission modifiers, not commands
-            if (sub.endsWith(".anywhere") || sub.endsWith(".other")) return null;
-        }
-        
-        // Sign permissions don't map to /claim subcommands (they're separate commands)
-        if (permission.startsWith("sign.")) {
-            return null;
-        }
-        
-        // claiminfo is a separate command, not a /claim subcommand
-        if (permission.equals("claiminfo")) {
-            return null;
-        }
-        
-        return null;
-    }
-    
     @SuppressWarnings("all")
     /** Tab completions by command name, for callers with no Bukkit {@link Command} instance. */
     public List<String> completeTab(CommandSender sender, String commandName, String alias, String[] args) {
@@ -4163,91 +4071,8 @@ public class ClaimCommand implements CommandExecutor, TabCompleter {
                         ? Collections.singletonList("[claimId]")
                         : Collections.emptyList();
             }
-            // Get available player commands from config (filtered by permissions)
-            List<String> availableCommands = getAvailablePlayerCommands(sender);
-            
-            // Also include GP commands from SUBS that the player has permission for
-            // These are commands we handle but may not be in player-commands config
-            List<String> allCommands = new ArrayList<>(availableCommands);
-            
-            // Add commands from SUBS that require specific permissions
-            if (sender.hasPermission("griefprevention.claims")) {
-                // Base commands available to all with claims permission
-                if (!allCommands.contains("gui")) allCommands.add("gui");
-                if (!allCommands.contains("menu")) allCommands.add("menu");
-                if (!allCommands.contains("info")) allCommands.add("info");
-                if (!allCommands.contains("list")) allCommands.add("list");
-                if (!allCommands.contains("create")) allCommands.add("create");
-                if (!allCommands.contains("!")) allCommands.add("!");
-                if (!allCommands.contains("resize")) allCommands.add("resize");
-                if (!allCommands.contains("map")) allCommands.add("map");
-                if (!allCommands.contains("movesign")) allCommands.add("movesign");
-            }
-            
-            if (sender.hasPermission("griefprevention.adminclaimslist")) {
-                if (!allCommands.contains("adminlist")) allCommands.add("adminlist");
-            }
-            
-            // GP commands that we dispatch (check base GP permissions)
-            if (sender.hasPermission("griefprevention.claims")) {
-                // Trust commands
-                if (!allCommands.contains("trust")) allCommands.add("trust");
-                if (!allCommands.contains("untrust")) allCommands.add("untrust");
-                if (!allCommands.contains("accesstrust")) allCommands.add("accesstrust");
-                if (!allCommands.contains("containertrust")) allCommands.add("containertrust");
-                if (!allCommands.contains("permissiontrust")) allCommands.add("permissiontrust");
-                
-                // Claim management
-                if (!allCommands.contains("abandon")) allCommands.add("abandon");
-                if (!allCommands.contains("abandonall")) allCommands.add("abandonall");
-                if (!allCommands.contains("transfer")) allCommands.add("transfer");
-                
-                // Subdivision commands
-                if (!allCommands.contains("subdivideclaim")) allCommands.add("subdivideclaim");
-                if (!allCommands.contains("3dsubdivideclaim")) allCommands.add("3dsubdivideclaim");
-                if (!allCommands.contains("restrictsubclaim")) allCommands.add("restrictsubclaim");
-                if (!allCommands.contains("basic")) allCommands.add("basic");
-                if (!allCommands.contains("explosions")) allCommands.add("explosions");
-            }
-            
-            // Rental/eviction commands
-            if (sender.hasPermission("griefprevention.evict")) {
-                if (!allCommands.contains("evict")) allCommands.add("evict");
-            }
-            if (sender.hasPermission("griefprevention.claim.cancelrent")) {
-                if (!allCommands.contains("cancelrent")) allCommands.add("cancelrent");
-            }
-            if (sender.hasPermission(ClaimSnapshotStore.getPermission())) {
-                if (!allCommands.contains("snapshot")) allCommands.add("snapshot");
-            }
-            if (sender.hasPermission("griefprevention.claim.gui.flags")) {
-                if (!allCommands.contains("flags")) allCommands.add("flags");
-            }
-            if (sender.hasPermission("griefprevention.claim.gui.options")) {
-                if (!allCommands.contains("options")) allCommands.add("options");
-            }
-            if (!plugin.getConfigManager().isGlobalClaimsEnabled()) {
-                allCommands.removeIf(sub ->
-                    sub.equalsIgnoreCase("global") || sub.equalsIgnoreCase("globallist"));
-            }
-            if (plugin.getConfigManager().isMarketEnabled()
-                    && sender.hasPermission(codes.castled.gpexpansion.market.MarketManager.PERM_MARKET)) {
-                if (!allCommands.contains("market")) allCommands.add("market");
-                if (!allCommands.contains("shop")) allCommands.add("shop");
-            } else {
-                allCommands.removeIf(sub -> sub.equalsIgnoreCase("market") || sub.equalsIgnoreCase("shop"));
-            }
-            if (sender.hasPermission(codes.castled.gpexpansion.market.MarketManager.PERM_LISTED)) {
-                if (!allCommands.contains("listed")) allCommands.add("listed");
-            }
-            if (sender.hasPermission(codes.castled.gpexpansion.market.MarketManager.PERM_EDIT)
-                    || sender.hasPermission(codes.castled.gpexpansion.market.MarketManager.PERM_ADMIN)) {
-                if (!allCommands.contains("removelisting")) allCommands.add("removelisting");
-            }
-            
-            // Filter by input and return
-            return allCommands.stream()
-                .filter(s -> s.toLowerCase().startsWith(args[0].toLowerCase()))
+            return availableCommands(sender).stream()
+                .filter(s -> s.startsWith(first))
                 .sorted()
                 .collect(Collectors.toList());
         }
@@ -4265,15 +4090,7 @@ public class ClaimCommand implements CommandExecutor, TabCompleter {
                     }
                     return new ArrayList<>();
                 case "color":
-                    if (args.length == 2) {
-                        List<String> colors = new ArrayList<>(WAYPOINT_COLOR_NAMES);
-                        colors.add("reset");
-                        return colors.stream()
-                            .filter(c -> c.startsWith(args[1].toLowerCase(Locale.ROOT)))
-                            .sorted()
-                            .collect(Collectors.toList());
-                    }
-                    return new ArrayList<>();
+                    return completeColor(sender, Arrays.copyOfRange(args, 1, args.length));
                 case "create":
                     return Collections.singletonList("<radius>");
                 case "resize":

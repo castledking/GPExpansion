@@ -2,8 +2,11 @@ package codes.castled.gpexpansion.gp;
 
 import codes.castled.gpexpansion.GPExpansionPlugin;
 import codes.castled.gpexpansion.command.ClaimCommand;
+import codes.castled.gpexpansion.gui.GUIManager;
 import codes.castled.gpexpansion.listener.CommandInterceptListener;
 import codes.castled.gpexpansion.storage.ClaimSnapshotStore;
+import codes.castled.gpexpansion.util.Config;
+import codes.castled.gpexpansion.util.Messages;
 import com.griefprevention.api.ClaimCommandAddon;
 import com.griefprevention.api.ClaimCommandAddonRegistry;
 import com.griefprevention.api.ClaimCommandContext;
@@ -17,6 +20,7 @@ import org.mockito.ArgumentCaptor;
 
 import java.lang.reflect.Proxy;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -108,7 +112,83 @@ class ClaimCommandAddonImplTest {
     }
 
     @Test
-    void legacyFourArgumentCallbackStillRoutesOnlySnapshots() throws Throwable {
+    void colorUsesTheSamePermissionsAndArgumentsOnBothCommandPaths() {
+        ClaimCommand standalone;
+        try (var ignored = mockConstruction(GPBridge.class)) {
+            standalone = new ClaimCommand(plugin);
+        }
+        when(player.hasPermission("griefprevention.claims")).thenReturn(true);
+        assertFalse(addon.getSubcommandCompletions(player, "claim").contains("color"));
+        assertTrue(addon.getTabCompletions(player, "claim", "color", new String[]{""}).isEmpty());
+        assertTrue(standalone.completeTab(player, "claim", "claim", new String[]{"color", ""}).isEmpty());
+
+        when(player.hasPermission("griefprevention.claim.color")).thenReturn(true);
+        assertEquals(List.of("color"), ClaimCommandAddonRegistry.getAdditionalSubcommandCompletions(player, "claim", "CoLo"));
+        assertEquals(List.of("color"), standalone.completeTab(player, "claim", "claim", new String[]{"COLO"}));
+        assertEquals(17, addon.getTabCompletions(player, "claim", "color", new String[]{""}).size());
+        assertEquals(List.of("red", "reset"), addon.getTabCompletions(player, "claim", "color", new String[]{"R"}));
+        assertEquals(List.of("red", "reset"), standalone.completeTab(player, "claim", "claim", new String[]{"color", "r"}));
+        assertTrue(addon.getTabCompletions(player, "claim", "color", new String[]{"red", ""}).isEmpty());
+        when(player.hasPermission("griefprevention.claim.color.other")).thenReturn(true);
+        assertEquals(List.of("[claimId]"), addon.getTabCompletions(player, "claim", "color", new String[]{"red", ""}));
+        assertTrue(addon.getSubcommandCompletions(player, "aclaim").isEmpty());
+        assertTrue(addon.getTabCompletions(player, "aclaim", "color", new String[]{""}).isEmpty());
+    }
+
+    @Test
+    void aliasRoutesAddonCommandsOnlyAndPreservesArguments() {
+        String[] args = {"#A1b2C3", "42"};
+        assertFalse(addon.handleSubcommand(new ClaimCommandContext(player, "aclaim", "color", args, null)));
+        assertFalse(addon.handleSubcommand(new ClaimCommandContext(player, "claim", "transfer", args, null)));
+        assertFalse(addon.handleSubcommand(new ClaimCommandContext(player, "claim", "create", args, null)));
+        assertTrue(addon.handleSubcommand(new ClaimCommandContext(player, "claim", "COLOR", args, null)));
+        verify(command).run(player, "claim", "claim", new String[]{"color", "#A1b2C3", "42"});
+        verifyNoMoreInteractions(command);
+    }
+
+    @Test
+    void addonHelpAndCompletionRespectFeatureSettingsPermissionsAndUnload() throws Throwable {
+        Config config = mock(Config.class);
+        GUIManager gui = mock(GUIManager.class);
+        Messages messages = mock(Messages.class);
+        when(plugin.getMessages()).thenReturn(messages);
+        when(messages.getRaw(anyString(), anyString())).thenAnswer(call -> call.getArgument(1));
+        when(plugin.getConfigManager()).thenReturn(config);
+        when(plugin.getGUIManager()).thenReturn(gui);
+        when(player.hasPermission("griefprevention.claims")).thenReturn(true);
+        when(player.hasPermission("griefprevention.claimfly.use")).thenReturn(true);
+        when(player.hasPermission("griefprevention.claim.ban")).thenReturn(true);
+        List<String> available = addon.getSubcommandCompletions(player, "claim");
+        assertTrue(available.containsAll(List.of("collectrent", "ban")));
+        for (String hidden : List.of("unban", "banlist", "name", "icon", "desc", "map", "fly", "color")) {
+            assertFalse(available.contains(hidden), hidden);
+        }
+
+        // GPExpansion still compiles against GP3D versions predating the optional help callback.
+        var proxy = Proxy.getInvocationHandler(addon);
+        var help = HelpApi.class.getMethod("getSubcommandHelp", CommandSender.class, String.class);
+        Object[] args = {player, "claim"};
+        var before = (Map<?, ?>) proxy.invoke(addon, help, args);
+        assertFalse(before.containsKey("color <color|#hex|reset>"));
+        when(player.hasPermission("griefprevention.claim.color")).thenReturn(true);
+        when(config.isClaimFlightEnabled()).thenReturn(true);
+        when(gui.isGUIEnabled()).thenReturn(true);
+        available = addon.getSubcommandCompletions(player, "claim");
+        assertTrue(available.containsAll(List.of("map", "fly", "color", "gui", "menu")));
+        var after = (Map<?, ?>) proxy.invoke(addon, help, args);
+        assertTrue(after.keySet().containsAll(List.of("color <color|#hex|reset>", "map", "fly", "gui")));
+        assertFalse(after.containsKey("menu"));
+        assertEquals(Map.of(), proxy.invoke(addon, help, new Object[]{player, "aclaim"}));
+        ClaimCommandAddonImpl.unregister();
+        assertEquals(Map.of(), proxy.invoke(addon, help, args));
+    }
+
+    interface HelpApi {
+        Map<String, String> getSubcommandHelp(CommandSender sender, String root);
+    }
+
+    @Test
+    void legacyFourArgumentCallbackStillRoutesSnapshots() throws Throwable {
         var handler = Proxy.getInvocationHandler(addon);
         var method = LegacyApi.class.getMethod("executeSubcommand", CommandSender.class, String.class,
                 String.class, String[].class);

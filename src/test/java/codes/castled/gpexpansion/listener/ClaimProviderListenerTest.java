@@ -23,16 +23,20 @@ class ClaimProviderListenerTest {
         when(server.getPluginManager()).thenReturn(manager);
         when(manager.getPlugin("GriefPrevention")).thenReturn(provider);
         var listener = new ClaimProviderListener(gpx);
-        listener.onDisable(new PluginDisableEvent(unrelated));
+        // Paper's event constructor queries the live server for the primary thread.
+        PluginDisableEvent event = mock(PluginDisableEvent.class);
+        when(event.getPlugin()).thenReturn(unrelated);
+        listener.onDisable(event);
         verify(manager, never()).disablePlugin(any());
-        listener.onDisable(new PluginDisableEvent(provider));
+        when(event.getPlugin()).thenReturn(provider);
+        listener.onDisable(event);
         verify(manager).disablePlugin(gpx);
         when(manager.getPlugin("GriefPrevention")).thenReturn(null);
         when(manager.getPlugin("GriefPrevention3D")).thenReturn(provider);
-        listener.onDisable(new PluginDisableEvent(provider));
+        listener.onDisable(event);
         verify(manager, times(2)).disablePlugin(gpx);
         when(gpx.isEnabled()).thenReturn(false);
-        listener.onDisable(new PluginDisableEvent(provider));
+        listener.onDisable(event);
         verify(manager, times(2)).disablePlugin(gpx);
     }
 }

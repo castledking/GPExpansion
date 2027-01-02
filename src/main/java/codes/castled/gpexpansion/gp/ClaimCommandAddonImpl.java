@@ -4,6 +4,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
 import codes.castled.gpexpansion.GPExpansionPlugin;
+import codes.castled.gpexpansion.command.ClaimAddonCommands;
 import codes.castled.gpexpansion.command.ClaimCommand;
 import codes.castled.gpexpansion.waypoint.WaypointBarMode;
 
@@ -14,6 +15,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * GP3D ClaimCommandAddon implementation. Registers with GP3D's addon registry when present,
@@ -39,7 +41,7 @@ public class ClaimCommandAddonImpl {
                     ClaimCommandAddonImpl::invoke);
             registryClass.getMethod("register", addonClass).invoke(null, proxy);
             registration = new Registration(plugin, proxy, unregister);
-            plugin.debug("Registered GP3D ClaimCommandAddon for enhanced tab completion and snapshot execution");
+            plugin.debug("Registered GP3D ClaimCommandAddon for completion, help and command execution");
         } catch (ReflectiveOperationException | LinkageError | SecurityException ignored) {
             // The addon API is optional on vanilla GP and older GP3D versions.
         }
@@ -75,7 +77,12 @@ public class ClaimCommandAddonImpl {
                         (String) args[2], (String[]) args[3]);
             }
             if ("getSubcommandCompletions".equals(name)) {
-                return getSubcommandCompletions((CommandSender) args[0], (String) args[1]);
+                return "claim".equalsIgnoreCase((String) args[1])
+                        ? ClaimAddonCommands.names(current.plugin(), (CommandSender) args[0]) : List.of();
+            }
+            if ("getSubcommandHelp".equals(name)) {
+                return "claim".equalsIgnoreCase((String) args[1])
+                        ? ClaimAddonCommands.help(current.plugin(), (CommandSender) args[0]) : Map.of();
             }
             if ("handleSubcommand".equals(name) && args != null && args.length == 1 && args[0] != null) {
                 return handleContext(current.plugin(), args[0]);
@@ -84,18 +91,19 @@ public class ClaimCommandAddonImpl {
             String lower = name.toLowerCase(Locale.ROOT);
             if (args != null && args.length >= 4 && (lower.contains("execute") || lower.contains("handle"))
                     && args[0] instanceof CommandSender sender && args[1] instanceof String root
-                    && args[2] instanceof String sub && isSnapshot(root, sub)
+                    && args[2] instanceof String sub && owns(root, sub)
                     && (args[3] == null || args[3] instanceof String[])) {
-                return handleSnapshot(current.plugin(), sender, (String[]) args[3]);
+                return handleCommand(current.plugin(), sender, sub, (String[]) args[3]);
             }
             if (args != null && args.length >= 2 && lower.contains("handles")) {
-                return args[0] instanceof String root && args[1] instanceof String sub && isSnapshot(root, sub);
+                return args[0] instanceof String root && args[1] instanceof String sub && owns(root, sub);
             }
         }
 
         Class<?> type = method.getReturnType();
         if (type == boolean.class || type == Boolean.class) return false;
         if (type == List.class) return Collections.emptyList();
+        if (type == Map.class) return Collections.emptyMap();
         return null;
     }
 
@@ -103,28 +111,29 @@ public class ClaimCommandAddonImpl {
         // Vanilla GP and older GP3D versions may lack ClaimCommandContext.
         Class<?> type = context.getClass();
         CommandSender sender;
+        String sub;
         String[] tail;
         try {
             String root = (String) type.getMethod("getRootCommand").invoke(context);
-            String sub = (String) type.getMethod("getSubcommand").invoke(context);
-            if (!isSnapshot(root, sub)) return false;
+            sub = (String) type.getMethod("getSubcommand").invoke(context);
+            if (!owns(root, sub)) return false;
             sender = (CommandSender) type.getMethod("getSender").invoke(context);
             tail = (String[]) type.getMethod("getArgs").invoke(context);
         } catch (ReflectiveOperationException | ClassCastException ignored) {
             return false;
         }
-        return sender != null && handleSnapshot(plugin, sender, tail);
+        return sender != null && handleCommand(plugin, sender, sub, tail);
     }
 
-    private static boolean isSnapshot(String root, String sub) {
-        return "claim".equalsIgnoreCase(root) && "snapshot".equalsIgnoreCase(sub);
+    private static boolean owns(String root, String sub) {
+        return "claim".equalsIgnoreCase(root) && sub != null && ClaimAddonCommands.names().contains(sub.toLowerCase(Locale.ROOT));
     }
 
-    private static boolean handleSnapshot(GPExpansionPlugin plugin, CommandSender sender, String[] tail) {
+    private static boolean handleCommand(GPExpansionPlugin plugin, CommandSender sender, String sub, String[] tail) {
         ClaimCommand cmd = plugin.getClaimCommand();
         if (cmd == null) return false;
         String[] fullArgs = new String[1 + (tail == null ? 0 : tail.length)];
-        fullArgs[0] = "snapshot";
+        fullArgs[0] = sub.toLowerCase(Locale.ROOT);
         if (tail != null) System.arraycopy(tail, 0, fullArgs, 1, tail.length);
         cmd.run(sender, "claim", "claim", fullArgs);
         return true;
@@ -150,6 +159,8 @@ public class ClaimCommandAddonImpl {
 
         // Add [claimId] for subcommands that support claim ID as argument
         switch (sub) {
+            case "color":
+                return ClaimCommand.completeColor(sender, args);
             case "info":
                 if (args != null && args.length == 1) out.add("[claimId]");
                 break;
@@ -302,84 +313,6 @@ public class ClaimCommandAddonImpl {
                 break;
             default:
                 break;
-        }
-        return out;
-    }
-
-    private static List<String> getSubcommandCompletions(CommandSender sender, String rootCommand) {
-        if (!"claim".equalsIgnoreCase(rootCommand)) return Collections.emptyList();
-
-        List<String> out = new ArrayList<>();
-        if (sender.hasPermission("griefprevention.claims")) {
-            out.add("gui");
-            out.add("menu");
-            out.add("name");
-            out.add("desc");
-            out.add("icon");
-        }
-        if (sender.hasPermission("griefprevention.claiminfo")) {
-            out.add("info");
-        }
-        if (sender.hasPermission("griefprevention.claim.bar")) {
-            out.add("bar");
-        }
-        if (sender.hasPermission("griefprevention.sign.move.rent")
-                || sender.hasPermission("griefprevention.sign.move.sell")
-                || sender.hasPermission("griefprevention.sign.move.mailbox")
-                || sender.hasPermission("griefprevention.sign.move.global")
-                || sender.hasPermission("griefprevention.sign.move.self-mailbox")) {
-            out.add("movesign");
-        }
-        if (sender.hasPermission("griefprevention.claim.gui.return")) {
-            out.add("!");
-        }
-        if (sender.hasPermission("griefprevention.claim.gui.flags")) {
-            out.add("flags");
-        }
-        if (sender.hasPermission("griefprevention.claim.gui.options")) {
-            out.add("options");
-            out.add("resize");
-        }
-        if (sender.hasPermission("griefprevention.adminclaimslist")) {
-            out.add("adminlist");
-        }
-        if (sender.hasPermission("griefprevention.transferclaim")) {
-            out.add("transfer");
-        }
-        if (sender.hasPermission("griefprevention.claim.ban")) {
-            out.add("ban");
-            out.add("unban");
-            out.add("banlist");
-        }
-        if (sender.hasPermission("griefprevention.evict")) {
-            out.add("evict");
-        }
-        if (sender.hasPermission("griefprevention.claim.cancelrent")) {
-            out.add("cancelrent");
-        }
-        if (sender.hasPermission("griefprevention.claim.toggleglobal")) {
-            out.add("global");
-        }
-        if (sender.hasPermission("griefprevention.claim.gui.globallist")) {
-            out.add("globallist");
-        }
-        if (sender.hasPermission(codes.castled.gpexpansion.market.MarketManager.PERM_MARKET)) {
-            out.add("market");
-            out.add("shop");
-        }
-        if (sender.hasPermission(codes.castled.gpexpansion.market.MarketManager.PERM_LISTED)) {
-            out.add("listed");
-            out.add("removelisting");
-        }
-        if (sender.hasPermission("griefprevention.claim.teleport")) {
-            out.add("tp");
-            out.add("teleport");
-        }
-        if (sender.hasPermission("griefprevention.claim.setspawn")) {
-            out.add("setspawn");
-        }
-        if (sender.hasPermission(codes.castled.gpexpansion.storage.ClaimSnapshotStore.getPermission())) {
-            out.add("snapshot");
         }
         return out;
     }
